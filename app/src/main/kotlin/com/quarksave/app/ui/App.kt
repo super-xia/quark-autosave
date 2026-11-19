@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -42,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -68,16 +70,61 @@ object Prefs {
 }
 
 /** 从一坨文字里提取所有夸克分享链接，兼容用户复制的长文案（含口令/宣传语）。
- * 只收 URL 合法字符（字母数字 ?&=./#%_-），避免贪婪吞掉后面的中文标点/文字。 */
+ * 只收 URL 合法字符（字母数字 ?&=./#%_-），避免贪婪吞掉后面的中文标点/文字。
+ * 若同一行里有“提取码：abcd / 密码 abcd”这类文字，自动拼成 链接?pwd=abcd。 */
 fun extractQuarkLinks(text: String): List<String> {
     val pat = java.util.regex.Pattern.compile("https?://(?:pan|drive)\\.quark\\.cn/s/[A-Za-z0-9]+[A-Za-z0-9?&=./#%_-]*")
+    val hasPwd = java.util.regex.Pattern.compile("[?&#]pwd=")
+    // 只有一条链接时，整段文案都可以用来找提取码（码常被单独放在下一行）
+    var linkCount = 0
+    val counter = pat.matcher(text)
+    while (counter.find()) linkCount++
     val m = pat.matcher(text)
     val out = mutableListOf<String>()
     while (m.find()) {
-        val u = m.group().trimEnd('.', '，', '。', '！', '；', '、')
+        var u = m.group().trimEnd('.', '，', '。', '！', '；', '、')
+        if (u.isEmpty()) continue
+        // 链接本身没带提取码时，附近文案里找“提取码：xxxx / 密码 xxxx / 口令 xxxx”
+        if (!hasPwd.matcher(u).find()) {
+            val scope: String = if (linkCount <= 1) text else {
+                val lineStart = text.lastIndexOf('\n', m.start()).let { if (it < 0) 0 else it + 1 }
+                var lineEnd = text.indexOf('\n', m.end())
+                if (lineEnd < 0) lineEnd = text.length
+                // 再多看一行，兼容“链接\n提取码: xxxx”换行写法
+                val nextEnd = text.indexOf('\n', lineEnd + 1)
+                val scopeEnd = if (nextEnd < 0) text.length else nextEnd
+                text.substring(minOf(lineStart, m.start()), maxOf(scopeEnd, m.end()))
+            }
+            val code = QuarkApi.findPasscode(scope)
+            if (code.isNotEmpty()) {
+                u = u + (if (u.contains("?")) "&" else "?") + "pwd=" + code
+            }
+        }
         if (u.isNotEmpty()) out.add(u)
     }
     return out
+}
+
+/** 用户补填提取码后，把 pwd=xxxx 写回输入框里同一分享码的那一行，下次不再追问 */
+fun attachPasscodeToLine(text: String, pwdId: String, code: String): String {
+    if (code.isEmpty()) return text
+    val hasPwd = java.util.regex.Pattern.compile("[?&#]pwd=|提取码|提取碼|密码|密碼|口令")
+    return text.split("\n").joinToString("\n") { line ->
+        val t = line.trim()
+        if (t.isEmpty()) return@joinToString line
+        val id = try { QuarkApi.extractUrl(t)[0] } catch (_: Exception) { null }
+        if (id != null && id == pwdId && !hasPwd.matcher(t).find()) {
+            val joined = t + (if (t.contains("?")) "&" else "?") + "pwd=" + code
+            line.replace(t, joined)
+        } else line
+    }
+}
+
+/** 一次待填提取码的请求（后台线程阻塞等待 UI 结果） */
+class PasscodePrompt(val link: String, val pwdId: String, val message: String) {
+    val latch = java.util.concurrent.CountDownLatch(1)
+    @Volatile var result: String? = null
+    fun finish(code: String?) { result = code; latch.countDown() }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -131,6 +178,9 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
     var showProgress by remember { mutableStateOf(false) }
     val logText = remember { StringBuilder() }
     var log by remember { mutableStateOf("") }
+    // 提取码弹窗：转存线程阻塞等待用户输入
+    var passcodeReq by remember { mutableStateOf<PasscodePrompt?>(null) }
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
 
     // 去重追加工具：按行去重（同样分享码视为重复）；粘贴的长文案会自动提取其中的所有夸克链接
     fun appendDedup(current: String, addition: String): Pair<String, Int> {
@@ -290,7 +340,16 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
                     val savepath = Prefs.savepath(context)
                     val text = links.text.trim()
                     if (text.isEmpty()) { android.widget.Toast.makeText(context, "请粘贴分享链接", android.widget.Toast.LENGTH_SHORT).show(); return@Button }
-                    startTransfer(context, text, savepath, running, { running = it }, { progress = it }, { showProgress = it }, logText, { log = logText.toString() }) { done, total ->
+                    startTransfer(context, text, savepath, running, { running = it }, { progress = it }, { showProgress = it }, logText, { log = logText.toString() },
+                        onNeedPasscode = { link, pwdId, msg ->
+                            val req = PasscodePrompt(link, pwdId, msg)
+                            mainHandler.post { passcodeReq = req }
+                            // 后台线程阻塞等待弹窗结果（最长 10 分钟，避免卡死）
+                            try { req.latch.await(10, java.util.concurrent.TimeUnit.MINUTES) } catch (_: InterruptedException) { }
+                            val code = req.result?.trim().orEmpty()
+                            if (code.isEmpty()) null else code
+                        }
+                    ) { done, total ->
                         log = logText.toString()
                         // 不清空输入框：避免误删用户粘贴的长文案中的原文案；去重已在粘贴/提交时处理
                         if (done > 0) {
@@ -308,6 +367,60 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
             }
         }
     }
+
+    // ===== 需要提取码时弹窗（链接没写码 / 码写错了） =====
+    passcodeReq?.let { req ->
+        var input by remember(req) { mutableStateOf("") }
+        val focus = remember(req) { androidx.compose.ui.focus.FocusRequester() }
+        LaunchedEffect(req) { focus.requestFocus() }
+        AlertDialog(
+            onDismissRequest = { req.finish(null); passcodeReq = null },
+            title = { Text("该分享需要提取码", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Text(
+                        if (req.message.isBlank() || req.message == "未知错误")
+                            "这个分享链接需要提取码才能打开，请输入："
+                        else "服务端提示：${req.message}\n请输入提取码：",
+                        fontSize = 13.sp, color = Color(0xFF5A6472)
+                    )
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp)
+                            .focusRequester(focus),
+                        placeholder = { Text("提取码，如 a1b2", fontSize = 13.sp) },
+                        shape = RoundedCornerShape(13.dp)
+                    )
+                    Text(
+                        "填对后会自动写回上面的链接，下次不用再输",
+                        fontSize = 10.sp, color = Color(0xFF8A93A0), modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val code = input.trim()
+                    if (code.isEmpty()) {
+                        android.widget.Toast.makeText(context, "请输入提取码", android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        // 写回输入框对应那一行，避免重复询问
+                        links = TextFieldValue(attachPasscodeToLine(links.text, req.pwdId, code))
+                        req.finish(code)
+                        passcodeReq = null
+                    }
+                }) { Text("确定", fontSize = 14.sp) }
+            },
+            dismissButton = {
+                TextButton(onClick = { req.finish(null); passcodeReq = null }) {
+                    Text("跳过此链接", fontSize = 14.sp)
+                }
+            }
+        )
+    }
 }
 
 fun startTransfer(
@@ -320,6 +433,7 @@ fun startTransfer(
     setShowProgress: (Boolean) -> Unit,
     logText: StringBuilder,
     commitLog: () -> Unit,
+    onNeedPasscode: ((link: String, pwdId: String, message: String) -> String?)? = null,
     onComplete: (done: Int, total: Int) -> Unit = { _, _ -> }
 ) {
     setRunning(true); setShowProgress(true); setProgress(0f)
@@ -356,7 +470,13 @@ fun startTransfer(
         var processed = 0
         for ((i, link) in lines.withIndex()) {
             mainHandler.post { logText.append("\n【${i + 1}/$total】$link\n"); commitLog() }
-            val ok = try { api.saveTask(link, savepath) } catch (e: Exception) { false }
+            val ok = try {
+                if (onNeedPasscode != null) {
+                    api.saveTask(link, savepath) { l, id, msg -> onNeedPasscode.invoke(l, id, msg) }
+                } else {
+                    api.saveTask(link, savepath)
+                }
+            } catch (e: Exception) { false }
             if (ok) done++
             processed++
             val p = processed.toFloat() / total

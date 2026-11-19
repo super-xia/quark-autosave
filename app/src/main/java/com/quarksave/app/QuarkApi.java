@@ -144,18 +144,58 @@ public class QuarkApi {
     }
 
     // ---------- share ----------
+    /** 提取码回调：在工作线程中被调用，需阻塞等待 UI 返回用户输入的提取码。
+     * 返回 null / 空串表示用户跳过该链接。 */
+    public interface PasscodeRequester {
+        String requestPasscode(String link, String pwdId, String message);
+    }
+
+    /** 可以从链接或文案中直接匹配到的提取码（提取码：abcd / 密码:abcd / ?pwd=abcd ...） */
+    private static final Pattern PASSCODE_TEXT = Pattern.compile(
+            "(?<![A-Za-z0-9])(?:提取码|提取碼|访问码|訪問碼|密码|密碼|口令|passcode|pwd)\\s*[:：=]?\\s*([A-Za-z0-9]{4,8})",
+            Pattern.CASE_INSENSITIVE);
+
+    /** 从任意文本（链接或整段分享文案）里取出提取码，没有则返回空串 */
+    public static String findPasscode(String text) {
+        if (text == null) return "";
+        Matcher m = Pattern.compile("[?&#]pwd=([A-Za-z0-9]+)").matcher(text);
+        if (m.find()) return m.group(1);
+        Matcher m2 = PASSCODE_TEXT.matcher(text);
+        if (m2.find()) return m2.group(1);
+        return "";
+    }
+
     public static String[] extractUrl(String url) {
         String pwd_id = null;
         Matcher m = Pattern.compile("/s/(\\w+)").matcher(url);
         if (m.find()) pwd_id = m.group(1);
-        String passcode = "";
-        Matcher m2 = Pattern.compile("pwd=(\\w+)").matcher(url);
-        if (m2.find()) passcode = m2.group(1);
+        // 提取码：URL 里的 ?pwd= / &pwd= / #pwd= 优先，其次匹配文案里的“提取码：xxxx”
+        String passcode = findPasscode(url);
         // 取分享子目录 fid（32位hex或其它）
         String pdir_fid = "0";
         Matcher m3 = Pattern.compile("#/list/share/([a-zA-Z0-9]{32}|[a-zA-Z0-9]{16,})").matcher(url);
         if (m3.find()) pdir_fid = m3.group(1);
         return new String[]{pwd_id, passcode, pdir_fid};
+    }
+
+    /** 明确的“分享已失效”类错误：不弹提取码框，直接报错 */
+    private static boolean looksDead(String msg) {
+        if (msg == null) return false;
+        return msg.contains("失效") || msg.contains("取消") || msg.contains("不存在")
+                || msg.contains("过期") || msg.contains("删除")
+                || msg.contains("违规") || msg.contains("屏蔽");
+    }
+
+    /** 判断 token 接口的失败是否可能是“缺少/输错提取码” */
+    private static boolean isPasscodeProblem(JSONObject st, String passcode) {
+        String msg = st.optString("message", "");
+        int code = st.optInt("code", -1);
+        if (looksDead(msg)) return false;
+        // 链接本来就没带提取码：任何非失效类失败都先按“需要提取码”处理，让用户试一次
+        if (passcode == null || passcode.isEmpty()) return true;
+        return msg.contains("提取码") || msg.contains("密码") || msg.contains("口令")
+                || msg.toLowerCase().contains("passcode")
+                || code == 41004 || code == 41010 || code == 41011 || code == 41012;
     }
 
     private JSONObject getStoken(String pwd_id, String passcode) throws Exception {
@@ -314,6 +354,14 @@ public class QuarkApi {
      * @return true 表示成功或已经存在
      */
     public boolean saveTask(String shareurl, String savepath) {
+        return saveTask(shareurl, savepath, null);
+    }
+
+    /**
+     * 带提取码回调的转存。当分享需要提取码而链接里没带（或带错了）时，
+     * 通过 requester 弹窗让用户填写，然后自动重试；用户跳过则放弃该链接。
+     */
+    public boolean saveTask(String shareurl, String savepath, PasscodeRequester requester) {
         String[] ex = extractUrl(shareurl);
         String pwdId = ex[0];
         if (pwdId == null) { emitAsync("链接格式无法识别：" + shareurl); return false; }
@@ -321,12 +369,33 @@ public class QuarkApi {
         String shareSubFid = ex[2];
 
         try {
-            JSONObject st = getStoken(pwdId, passcode);
-            if (st.optInt("code") != 0) {
-                emitAsync("链接无效或已失效：" + st.optString("message", "未知错误"));
+            JSONObject st = null;
+            String stoken = null;
+            boolean asked = false;
+            while (true) {
+                st = getStoken(pwdId, passcode);
+                if (st.optInt("code") == 0) {
+                    stoken = st.optJSONObject("data").optString("stoken");
+                    break;
+                }
+                String msg = st.optString("message", "");
+                if (msg.isEmpty()) msg = "未知错误";
+                if (!asked && requester != null && isPasscodeProblem(st, passcode)) {
+                    asked = true;
+                    if (passcode.isEmpty()) emitAsync("该分享需要提取码，等待输入…");
+                    else emitAsync("提取码可能有误（" + msg + "），等待重新输入…");
+                    String input = requester.requestPasscode(shareurl, pwdId, msg);
+                    if (input == null || input.trim().isEmpty()) {
+                        emitAsync("已跳过：未提供提取码");
+                        return false;
+                    }
+                    passcode = input.trim();
+                    continue;
+                }
+                emitAsync("链接无效或已失效：" + msg);
                 return false;
             }
-            String stoken = st.optJSONObject("data").optString("stoken");
+            final String usePasscode = passcode;
 
             // 分享根目录详情
             // 若链接指向分享的子目录(#/list/share/<fid>)，则只转存该子目录的内容
@@ -345,7 +414,8 @@ public class QuarkApi {
             // 整份转存：不管是单个文件夹还是分散文件，都整体移动到目标文件夹
             // - 单个文件夹 → 文件夹整体移动（保持完整）
             // - 分散文件   → 直接移动到目标文件夹
-            emitAsync("整份转存 " + shareList.length() + " 个条目");
+            emitAsync("整份转存 " + shareList.length() + " 个条目"
+                    + (usePasscode.isEmpty() ? "" : "（提取码 " + usePasscode + "）"));
             return directSaveAll(shareList, pwdId, stoken, savepath);
         } catch (Exception e) {
             emitAsync("转存异常：" + e.getClass().getSimpleName() + ": " + e.getMessage());
