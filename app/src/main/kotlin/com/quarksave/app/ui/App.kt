@@ -630,8 +630,14 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
             },
             confirmButton = {
                 Row {
-                    TextButton(onClick = { dlSelected = dlCandidates.indices.toSet() }) {
-                        Text("全选", fontSize = 13.sp)
+                    TextButton(onClick = {
+                        val allSelected = dlCandidates.isNotEmpty() && dlSelected.size == dlCandidates.size
+                        dlSelected = if (allSelected) emptySet() else dlCandidates.indices.toSet()
+                    }) {
+                        Text(
+                            if (dlCandidates.isNotEmpty() && dlSelected.size == dlCandidates.size) "取消全选" else "全选",
+                            fontSize = 13.sp
+                        )
                     }
                     TextButton(onClick = {
                         val picked = dlSelected.sorted().map { dlCandidates[it] }
