@@ -53,6 +53,14 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.quarksave.app.QuarkApi
+import com.quarksave.app.GuestDownloader
+import com.quarksave.app.DownloadStore
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.OutlinedButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -67,6 +75,14 @@ object Prefs {
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_COOKIE, v).apply()
     fun setPath(c: Context, v: String) =
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_PATH, v).apply()
+}
+
+private fun fmtBytes(n: Long): String {
+    if (n <= 0) return "0 B"
+    if (n >= 1073741824L) return String.format(java.util.Locale.US, "%.2f GB", n / 1073741824.0)
+    if (n >= 1048576L) return String.format(java.util.Locale.US, "%.1f MB", n / 1048576.0)
+    if (n >= 1024L) return String.format(java.util.Locale.US, "%.0f KB", n / 1024.0)
+    return "$n B"
 }
 
 /** 从一坨文字里提取所有夸克分享链接，兼容用户复制的长文案（含口令/宣传语）。
@@ -182,6 +198,16 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
     var passcodeReq by remember { mutableStateOf<PasscodePrompt?>(null) }
     val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
 
+    // ===== 免登录直接下载状态 =====
+    var dlParsing by remember { mutableStateOf(false) }
+    var dlRunning by remember { mutableStateOf(false) }
+    var dlCancel by remember { mutableStateOf(false) }
+    var dlProgress by remember { mutableStateOf(0f) }
+    var dlStatus by remember { mutableStateOf("") }
+    var dlCandidates by remember { mutableStateOf<List<GuestDownloader.ShareFile>>(emptyList()) }
+    var showDlPicker by remember { mutableStateOf(false) }
+    var dlSelected by remember { mutableStateOf<Set<Int>>(emptySet()) }
+
     // 去重追加工具：按行去重（同样分享码视为重复）；粘贴的长文案会自动提取其中的所有夸克链接
     fun appendDedup(current: String, addition: String): Pair<String, Int> {
         val extracted = extractQuarkLinks(addition).ifEmpty { addition.split("\n").map { it.trim() }.filter { it.isNotEmpty() } }
@@ -198,6 +224,100 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
         if (newLines.isEmpty()) return Pair(current, 0)
         val merged = (curLines + newLines).joinToString("\n")
         return Pair(merged, newLines.size)
+    }
+
+    // ===== 免登录下载：解析链接 → 列文件 → 选择 → 下载 =====
+    fun doDownload(files: List<GuestDownloader.ShareFile>, selected: Set<Int>) {
+        if (selected.isEmpty()) return
+        dlRunning = true
+        dlCancel = false
+        dlProgress = 0f
+        val targets = selected.sorted().map { files[it] }
+        val total = targets.size
+        Thread {
+            var doneCount = 0
+            val gd = GuestDownloader()
+            gd.setLog { line -> mainHandler.post { dlStatus = line } }
+            for ((i, f) in targets.withIndex()) {
+                if (dlCancel) break
+                try {
+                    mainHandler.post { dlStatus = "【${i + 1}/$total】${f.name} 取直链…" }
+                    val du = gd.directUrl(f)
+                    if (du == null) {
+                        mainHandler.post { dlStatus = "【${i + 1}/$total】${f.name} 直链获取失败，跳过" }
+                        continue
+                    }
+                    val temp = DownloadStore.newTempFile(context, f.name)
+                    val base = doneCount.toFloat() / total
+                    gd.download(du, temp, f.size, 8, object : GuestDownloader.Progress {
+                        override fun onProgress(done: Long, totalBytes: Long) {
+                            val frac = if (totalBytes > 0) done.toFloat() / totalBytes else 0f
+                            mainHandler.post {
+                                dlProgress = (base + frac / total).coerceIn(0f, 1f)
+                                dlStatus = "【${i + 1}/$total】${f.name}  ${fmtBytes(done)} / ${fmtBytes(totalBytes)}"
+                            }
+                        }
+                        override fun isCancelled(): Boolean = dlCancel
+                    })
+                    val path = DownloadStore.publish(context, temp, f.name)
+                    temp.delete()
+                    doneCount++
+                    mainHandler.post {
+                        dlProgress = doneCount.toFloat() / total
+                        dlStatus = "【${i + 1}/$total】已保存：$path"
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post { dlStatus = "【${i + 1}/$total】${f.name} 失败：${e.message}" }
+                }
+            }
+            mainHandler.post {
+                dlRunning = false
+                if (!dlCancel) dlProgress = 1f
+                dlStatus = if (dlCancel) "已取消" else "下载完成：$doneCount/$total"
+                android.widget.Toast.makeText(context, dlStatus, android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }.start()
+    }
+
+    fun startDlFlow() {
+        val text = links.text.trim()
+        if (text.isEmpty()) {
+            android.widget.Toast.makeText(context, "请粘贴分享链接", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        // 提取夸克 + UC 分享链接（兼容长文案）
+        val urls = mutableListOf<String>()
+        val pat = java.util.regex.Pattern.compile("https?://(?:pan\\.quark\\.cn|drive\\.uc\\.cn|fast\\.uc\\.cn)/s/[0-9A-Za-z]+(?:[?#][0-9A-Za-z_=&%.+\\-]*)?")
+        val mm = pat.matcher(text)
+        while (mm.find()) urls.add(mm.group())
+        val finalUrls = if (urls.isNotEmpty()) urls else text.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+        dlParsing = true
+        dlStatus = "解析中…"
+        Thread {
+            val all = mutableListOf<GuestDownloader.ShareFile>()
+            var lastErr = ""
+            for (u in finalUrls) {
+                try {
+                    val gd = GuestDownloader()
+                    all.addAll(gd.listFiles(u, GuestDownloader.passcodeOf(u)))
+                } catch (e: Exception) {
+                    lastErr = e.message ?: ""
+                }
+            }
+            mainHandler.post {
+                dlParsing = false
+                if (all.isEmpty()) {
+                    dlStatus = if (lastErr.isNotEmpty()) "解析失败：$lastErr" else "没有解析到文件"
+                    android.widget.Toast.makeText(context, dlStatus, android.widget.Toast.LENGTH_LONG).show()
+                } else if (all.size == 1) {
+                    doDownload(all, setOf(0))
+                } else {
+                    dlCandidates = all
+                    dlSelected = all.indices.toSet()
+                    showDlPicker = true
+                }
+            }
+        }.start()
     }
 
     // 消费来自 Deep Link / 扫码的待填充链接（监听状态变化，回到前台也生效）
@@ -365,7 +485,118 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
             ) {
                 Text(if (running) "转存中…" else "开始转存", fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }
+
+            // ===== 免登录直接下载（夸克 / UC，不登录、不转存） =====
+            OutlinedButton(
+                onClick = { startDlFlow() },
+                enabled = !running && !dlRunning && !dlParsing,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+                    .height(46.dp)
+            ) {
+                Text(
+                    when {
+                        dlParsing -> "解析中…"
+                        dlRunning -> "下载中…"
+                        else -> "下载到本地（免登录）"
+                    },
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            if (dlRunning || dlStatus.isNotEmpty()) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("下载进度", fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                            if (dlRunning) {
+                                TextButton(onClick = { dlCancel = true }) { Text("取消", fontSize = 12.sp) }
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = dlProgress,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .height(6.dp)
+                        )
+                        Text(dlStatus, fontSize = 11.sp, color = Color(0xFF8A93A0),
+                            modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            }
         }
+    }
+
+    // ===== 多文件选择弹窗（多个文件时让用户确认全部/指定） =====
+    if (showDlPicker) {
+        AlertDialog(
+            onDismissRequest = { showDlPicker = false },
+            title = { Text("选择要下载的文件", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Text(
+                        "共 ${dlCandidates.size} 个文件，勾选后下载到 Download/${DownloadStore.SUBDIR}/：",
+                        fontSize = 12.sp, color = Color(0xFF5A6472)
+                    )
+                    LazyColumn(Modifier.heightIn(max = 360.dp).padding(top = 8.dp)) {
+                        itemsIndexed(dlCandidates) { idx, f ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        dlSelected = if (idx in dlSelected) dlSelected - idx else dlSelected + idx
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = idx in dlSelected,
+                                    onCheckedChange = { checked ->
+                                        dlSelected = if (checked) dlSelected + idx else dlSelected - idx
+                                    }
+                                )
+                                Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                                    Text(f.name, fontSize = 13.sp, maxLines = 1)
+                                    Text(
+                                        "${fmtBytes(f.size)} · ${if (f.video) "视频" else "文件"} · ${if (f.platform == "uc") "UC" else "夸克"}",
+                                        fontSize = 10.sp, color = Color(0xFF8A93A0)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = { dlSelected = dlCandidates.indices.toSet() }) {
+                        Text("全选", fontSize = 13.sp)
+                    }
+                    TextButton(onClick = {
+                        val sel = dlSelected
+                        showDlPicker = false
+                        doDownload(dlCandidates, sel)
+                    }) {
+                        Text("下载选中 (${dlSelected.size})", fontSize = 13.sp)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDlPicker = false }) {
+                    Text("取消", fontSize = 13.sp)
+                }
+            }
+        )
     }
 
     // ===== 需要提取码时弹窗（链接没写码 / 码写错了） =====
