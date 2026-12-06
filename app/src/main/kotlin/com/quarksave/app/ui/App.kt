@@ -207,6 +207,9 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
     var dlCandidates by remember { mutableStateOf<List<GuestDownloader.ShareFile>>(emptyList()) }
     var showDlPicker by remember { mutableStateOf(false) }
     var dlSelected by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var dlTargets by remember { mutableStateOf<List<GuestDownloader.ShareFile>>(emptyList()) }
+    var dlIndex by remember { mutableStateOf(0) }
+    var dlPaused by remember { mutableStateOf(false) }
 
     // 去重追加工具：按行去重（同样分享码视为重复）；粘贴的长文案会自动提取其中的所有夸克链接
     fun appendDedup(current: String, addition: String): Pair<String, Int> {
@@ -227,53 +230,76 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
     }
 
     // ===== 免登录下载：解析链接 → 列文件 → 选择 → 下载 =====
-    fun doDownload(files: List<GuestDownloader.ShareFile>, selected: Set<Int>) {
-        if (selected.isEmpty()) return
+    fun doDownload(files: List<GuestDownloader.ShareFile>, startIndex: Int) {
+        if (files.isEmpty() || startIndex >= files.size) return
         dlRunning = true
         dlCancel = false
-        dlProgress = 0f
-        val targets = selected.sorted().map { files[it] }
-        val total = targets.size
+        dlPaused = false
+        dlTargets = files
+        dlIndex = startIndex
         Thread {
-            var doneCount = 0
+            var doneCount = startIndex
+            val total = files.size
             val gd = GuestDownloader()
             gd.setLog { line -> mainHandler.post { dlStatus = line } }
-            for ((i, f) in targets.withIndex()) {
-                if (dlCancel) break
+            var i = startIndex
+            while (i < files.size) {
+                if (dlCancel || dlPaused) break
+                val f = files[i]
                 try {
-                    mainHandler.post { dlStatus = "【${i + 1}/$total】${f.name} 取直链…" }
+                    mainHandler.post { dlStatus = "【${i + 1}/$total】${f.path} 取直链…" }
                     val du = gd.directUrl(f)
                     if (du == null) {
-                        mainHandler.post { dlStatus = "【${i + 1}/$total】${f.name} 直链获取失败，跳过" }
-                        continue
+                        mainHandler.post { dlStatus = "【${i + 1}/$total】${f.path} 直链获取失败，跳过" }
+                        i++; mainHandler.post { dlIndex = i }; continue
                     }
-                    val temp = DownloadStore.newTempFile(context, f.name)
+                    val temp = DownloadStore.newTempFile(context, f.path)
                     val base = doneCount.toFloat() / total
                     gd.download(du, temp, f.size, 8, object : GuestDownloader.Progress {
                         override fun onProgress(done: Long, totalBytes: Long) {
                             val frac = if (totalBytes > 0) done.toFloat() / totalBytes else 0f
                             mainHandler.post {
                                 dlProgress = (base + frac / total).coerceIn(0f, 1f)
-                                dlStatus = "【${i + 1}/$total】${f.name}  ${fmtBytes(done)} / ${fmtBytes(totalBytes)}"
+                                dlStatus = "【${i + 1}/$total】${f.path}  ${fmtBytes(done)} / ${fmtBytes(totalBytes)}"
                             }
                         }
                         override fun isCancelled(): Boolean = dlCancel
+                        override fun isPaused(): Boolean = dlPaused
                     })
-                    val path = DownloadStore.publish(context, temp, f.name)
+                    val path = DownloadStore.publish(context, temp, f.path)
                     temp.delete()
                     doneCount++
+                    i++
                     mainHandler.post {
+                        dlIndex = i
                         dlProgress = doneCount.toFloat() / total
-                        dlStatus = "【${i + 1}/$total】已保存：$path"
+                        dlStatus = "【$i/$total】已保存：$path"
                     }
+                } catch (e: GuestDownloader.PausedException) {
+                    mainHandler.post { dlIndex = i; dlStatus = "已暂停（${i + 1}/$total）${f.path}" }
+                    break
                 } catch (e: Exception) {
-                    mainHandler.post { dlStatus = "【${i + 1}/$total】${f.name} 失败：${e.message}" }
+                    mainHandler.post { dlStatus = "【${i + 1}/$total】${f.path} 失败：${e.message}" }
+                    i++; mainHandler.post { dlIndex = i }
                 }
             }
             mainHandler.post {
                 dlRunning = false
-                if (!dlCancel) dlProgress = 1f
-                dlStatus = if (dlCancel) "已取消" else "下载完成：$doneCount/$total"
+                if (dlCancel) {
+                    dlStatus = "已取消"
+                    try {
+                        if (dlIndex < files.size) {
+                            val tf = DownloadStore.newTempFile(context, files[dlIndex].path)
+                            tf.delete()
+                            java.io.File(tf.path + ".state").delete()
+                        }
+                    } catch (_: Exception) { }
+                } else if (dlPaused) {
+                    // 保持暂停状态，保留 .part + .state 供继续
+                } else {
+                    dlProgress = 1f
+                    dlStatus = "下载完成：$doneCount/$total"
+                }
                 android.widget.Toast.makeText(context, dlStatus, android.widget.Toast.LENGTH_SHORT).show()
             }
         }.start()
@@ -310,7 +336,7 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
                     dlStatus = if (lastErr.isNotEmpty()) "解析失败：$lastErr" else "没有解析到文件"
                     android.widget.Toast.makeText(context, dlStatus, android.widget.Toast.LENGTH_LONG).show()
                 } else if (all.size == 1) {
-                    doDownload(all, setOf(0))
+                    doDownload(all, 0)
                 } else {
                     dlCandidates = all
                     dlSelected = all.indices.toSet()
@@ -506,7 +532,7 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
                 )
             }
 
-            if (dlRunning || dlStatus.isNotEmpty()) {
+            if (dlRunning || dlPaused || dlStatus.isNotEmpty()) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -518,8 +544,29 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
                     Column(Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("下载进度", fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                            if (dlRunning) {
-                                TextButton(onClick = { dlCancel = true }) { Text("取消", fontSize = 12.sp) }
+                            if (dlRunning && !dlPaused) {
+                                TextButton(onClick = { dlPaused = true }) { Text("暂停", fontSize = 12.sp) }
+                            }
+                            if (dlPaused && !dlRunning) {
+                                TextButton(onClick = { dlPaused = false; doDownload(dlTargets, dlIndex) }) {
+                                    Text("继续", fontSize = 12.sp)
+                                }
+                            }
+                            if (dlRunning || dlPaused) {
+                                TextButton(onClick = {
+                                    dlCancel = true
+                                    dlPaused = false
+                                    if (!dlRunning) {
+                                        try {
+                                            if (dlIndex < dlTargets.size) {
+                                                val tf = DownloadStore.newTempFile(context, dlTargets[dlIndex].path)
+                                                tf.delete()
+                                                java.io.File(tf.path + ".state").delete()
+                                            }
+                                        } catch (_: Exception) { }
+                                        dlStatus = "已取消"
+                                    }
+                                }) { Text("取消", fontSize = 12.sp) }
                             }
                         }
                         LinearProgressIndicator(
@@ -566,6 +613,10 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
                                     }
                                 )
                                 Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                                    val dir = f.path.substringBeforeLast('/', "")
+                                    if (dir.isNotEmpty()) {
+                                        Text("📁 $dir", fontSize = 10.sp, color = Color(0xFF8A93A0), maxLines = 1)
+                                    }
                                     Text(f.name, fontSize = 13.sp, maxLines = 1)
                                     Text(
                                         "${fmtBytes(f.size)} · ${if (f.video) "视频" else "文件"} · ${if (f.platform == "uc") "UC" else "夸克"}",
@@ -583,9 +634,9 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
                         Text("全选", fontSize = 13.sp)
                     }
                     TextButton(onClick = {
-                        val sel = dlSelected
+                        val picked = dlSelected.sorted().map { dlCandidates[it] }
                         showDlPicker = false
-                        doDownload(dlCandidates, sel)
+                        doDownload(picked, 0)
                     }) {
                         Text("下载选中 (${dlSelected.size})", fontSize = 13.sp)
                     }

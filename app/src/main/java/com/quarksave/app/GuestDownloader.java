@@ -5,6 +5,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -22,6 +23,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -40,6 +42,7 @@ public class GuestDownloader {
     public interface Progress {
         void onProgress(long done, long total);
         boolean isCancelled();
+        boolean isPaused();
     }
 
     public static class ShareFile {
@@ -62,6 +65,10 @@ public class GuestDownloader {
 
     public static class RangeUnsupported extends Exception {
         public RangeUnsupported() { super("服务端不支持 Range 请求"); }
+    }
+
+    public static class PausedException extends Exception {
+        public PausedException() { super("已暂停"); }
     }
 
     // 游客 UA：夸克分享页用 Chrome UA，UC 用官方客户端 UA
@@ -120,7 +127,7 @@ public class GuestDownloader {
         String stoken = shareToken(plat, pwdId, pc);
         if (stoken.isEmpty()) throw new Exception("获取分享 token 失败（链接失效 / 需要提取码）");
         List<ShareFile> out = new ArrayList<>();
-        walk(plat, pwdId, stoken, "0", "", out, 0);
+        walk(plat, pwdId, stoken, "0", "", "", out, 0);
         return out;
     }
 
@@ -151,7 +158,7 @@ public class GuestDownloader {
     }
 
     private void walk(String plat, String pwdId, String stoken, String pdirFid, String pdirToken,
-                      List<ShareFile> out, int depth) throws Exception {
+                      String parentPath, List<ShareFile> out, int depth) throws Exception {
         if (depth > 12) return;
         int page = 1;
         while (true) {
@@ -201,8 +208,10 @@ public class GuestDownloader {
                 boolean isDir = it.optBoolean("dir") || it.optInt("file_type", -1) == 0;
                 String fname = it.optString("file_name", "未命名");
                 if (isDir) {
+                    String dirName = it.optString("file_name", "");
+                    String subPath = parentPath.isEmpty() ? dirName : parentPath + "/" + dirName;
                     walk(plat, pwdId, stoken, it.optString("fid", "0"),
-                            it.optString("share_fid_token", ""), out, depth + 1);
+                            it.optString("share_fid_token", ""), subPath, out, depth + 1);
                 } else {
                     ShareFile f = new ShareFile();
                     f.platform = plat;
@@ -211,7 +220,7 @@ public class GuestDownloader {
                     f.fid = it.optString("fid", "");
                     f.fidToken = it.optString("share_fid_token", "");
                     f.name = fname;
-                    f.path = fname;
+                    f.path = parentPath.isEmpty() ? fname : parentPath + "/" + fname;
                     f.size = it.optLong("size", 0);
                     f.video = isVideo(plat, it, fname);
                     out.add(f);
@@ -376,23 +385,47 @@ public class GuestDownloader {
         int workers = Math.min(threads, blocks.size());
         if (workers <= 1) throw new RangeUnsupported();
 
-        try (RandomAccessFile raf = new RandomAccessFile(dest, "rw")) { raf.setLength(size); }
+        final File stateFile = new File(dest.getPath() + ".state");
+        final AtomicLongArray blockDone = new AtomicLongArray(blocks.size());
+        if (stateFile.exists()) {
+            try {
+                JSONObject st = new JSONObject(readAll(stateFile));
+                if (st.optLong("size") == size && st.optLong("block") == block) {
+                    JSONArray arr = st.optJSONArray("done");
+                    if (arr != null) {
+                        for (int i = 0; i < Math.min(arr.length(), blocks.size()); i++) {
+                            long len = blocks.get(i)[1] - blocks.get(i)[0] + 1;
+                            blockDone.set(i, Math.max(0, Math.min(arr.optLong(i), len)));
+                        }
+                    }
+                }
+            } catch (Exception ignored) { }
+        }
+
+        try (RandomAccessFile raf = new RandomAccessFile(dest, "rw")) {
+            if (raf.length() < size) raf.setLength(size);
+        }
 
         final AtomicLong done = new AtomicLong(0);
+        for (int i = 0; i < blocks.size(); i++) done.addAndGet(blockDone.get(i));
         final AtomicBoolean cancel = new AtomicBoolean(false);
+        final AtomicBoolean paused = new AtomicBoolean(false);
         final AtomicInteger idx = new AtomicInteger(0);
         final List<HttpURLConnection> active = Collections.synchronizedList(new ArrayList<>());
         final Exception[] err = new Exception[1];
 
         Thread watcher = new Thread(() -> {
             long lastTime = 0;
-            while (!cancel.get() && done.get() < size && err[0] == null) {
+            while (!cancel.get() && !paused.get() && err[0] == null) {
                 try { Thread.sleep(300); } catch (InterruptedException e) { return; }
                 if (cb != null && cb.isCancelled()) {
                     cancel.set(true);
-                    synchronized (active) {
-                        for (HttpURLConnection c : active) try { c.disconnect(); } catch (Exception ignored) { }
-                    }
+                    closeActive(active);
+                    return;
+                }
+                if (cb != null && cb.isPaused()) {
+                    paused.set(true);
+                    closeActive(active);
                     return;
                 }
                 long now = System.currentTimeMillis();
@@ -409,15 +442,19 @@ public class GuestDownloader {
         for (int i = 0; i < workers; i++) {
             Thread t = new Thread(() -> {
                 try (RandomAccessFile raf = new RandomAccessFile(dest, "rw")) {
-                    while (!cancel.get() && err[0] == null) {
+                    while (!cancel.get() && !paused.get() && err[0] == null) {
                         int my = idx.getAndIncrement();
                         if (my >= blocks.size()) break;
                         long[] b = blocks.get(my);
-                        final long[] p = {b[0]};
+                        long blockLen = b[1] - b[0] + 1;
+                        long already = blockDone.get(my);
+                        if (already >= blockLen) continue;
+                        final long[] p = {b[0] + already};
                         final long end = b[1];
+                        final int myIdx = my;
                         int attempt = 0;
                         while (p[0] <= end) {
-                            if (cancel.get()) return;
+                            if (cancel.get() || paused.get()) return;
                             attempt++;
                             HttpURLConnection c = null;
                             try {
@@ -437,10 +474,11 @@ public class GuestDownloader {
                                     int n;
                                     raf.seek(p[0]);
                                     while ((n = is.read(buf)) > 0) {
-                                        if (cancel.get()) return;
+                                        if (cancel.get() || paused.get()) return;
                                         raf.write(buf, 0, n);
                                         p[0] += n;
                                         done.addAndGet(n);
+                                        blockDone.set(myIdx, p[0] - b[0]);
                                         if (p[0] > end) break;
                                     }
                                 }
@@ -452,7 +490,7 @@ public class GuestDownloader {
                                     active.remove(c);
                                     try { c.disconnect(); } catch (Exception ignored) { }
                                 }
-                                if (cancel.get()) return;
+                                if (cancel.get() || paused.get()) return;
                                 if (attempt >= 3) { err[0] = e; return; }
                                 try { Thread.sleep(400L * attempt); } catch (InterruptedException ie) { return; }
                             }
@@ -466,12 +504,53 @@ public class GuestDownloader {
             ths.add(t);
         }
         for (Thread t : ths) t.join();
-        cancel.set(true);
         watcher.interrupt();
+
+        if (paused.get()) {
+            saveState(stateFile, size, block, blockDone);
+            throw new PausedException();
+        }
+        if (cancel.get()) {
+            stateFile.delete();
+            throw new IOException("已取消");
+        }
         if (err[0] instanceof RangeUnsupported) throw new RangeUnsupported();
         if (err[0] != null) throw err[0];
-        if (done.get() != size) throw new IOException("分片下载不完整：" + done.get() + "/" + size);
+        long totalDone = 0;
+        for (int i = 0; i < blocks.size(); i++) totalDone += blockDone.get(i);
+        if (totalDone != size) throw new IOException("分片下载不完整：" + totalDone + "/" + size);
+        stateFile.delete();
         if (cb != null) cb.onProgress(size, size);
+    }
+
+    private static void closeActive(List<HttpURLConnection> active) {
+        synchronized (active) {
+            for (HttpURLConnection c : active) try { c.disconnect(); } catch (Exception ignored) { }
+        }
+    }
+
+    private static void saveState(File stateFile, long size, long block, AtomicLongArray blockDone) {
+        try {
+            JSONObject st = new JSONObject();
+            st.put("size", size);
+            st.put("block", block);
+            JSONArray arr = new JSONArray();
+            for (int i = 0; i < blockDone.length(); i++) arr.put(blockDone.get(i));
+            st.put("done", arr);
+            try (FileOutputStream fos = new FileOutputStream(stateFile)) {
+                fos.write(st.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private static String readAll(File f) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            char[] buf = new char[4096];
+            int n;
+            while ((n = r.read(buf)) > 0) sb.append(buf, 0, n);
+        }
+        return sb.toString();
     }
 
     private void downloadSingle(DirectUrl du, File dest, long size, Progress cb) throws Exception {
